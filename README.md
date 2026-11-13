@@ -14,6 +14,14 @@ Configuration comes from `judge-deployment/.env.identity` (see `.env.identity.ex
 own Postgres (`identity-db`, schema by Flyway `V1` + `V2`), the JWT RSA key pair and lifetimes,
 Google OAuth, Redis.
 
+## Root admin password
+
+The V2 migration seeds the root admin `admin` with a published password. At startup, while `admin` still has it,
+the service replaces it with `OJ_ADMIN_PASSWORD` (`oj.admin.password`, in `.env.identity`) and ends the admin's
+sessions. If the setting is empty, is the seed password itself or breaks the password rule (8 characters, a letter
+and a digit), the service refuses to start with an `IllegalStateException` naming the setting. Once the password has
+been changed, the setting is ignored: change it later with `PUT /api/v1/users/me/password`.
+
 ## Login limits
 
 - `OJ_LOGIN_IP_LIMIT` (`oj.login.ip-limit`, default 30 failed password checks per address in 5 minutes) and

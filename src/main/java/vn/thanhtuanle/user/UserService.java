@@ -240,6 +240,38 @@ public class UserService {
         }
     }
 
+    /**
+     * At startup ({@link AdminPasswordBootstrap}): while the root admin still has the published seed password, replace
+     * it with {@code password} and end every session of the admin. Returns false, and changes nothing, when there is
+     * no admin or its password was changed already.
+     *
+     * @throws IllegalStateException when the seed is still in place and {@code password} is empty, the seed itself, or
+     *         breaks the password rule: the service must not run with a root login anyone can look up
+     */
+    @Transactional
+    public boolean replaceSeedAdminPassword(String password) {
+        User admin = userRepository.findByUsername("admin").orElse(null);
+        if (admin == null || admin.getPassword() == null
+                || !passwordEncoder.matches(DefaultAdminPasswordGauge.SEED_PASSWORD, admin.getPassword())) {
+            return false;
+        }
+        if (password == null || password.isBlank() || password.equals(DefaultAdminPasswordGauge.SEED_PASSWORD)) {
+            throw new IllegalStateException("OJ_ADMIN_PASSWORD must be set (and not the published seed password): "
+                    + "user 'admin' still has the seed password");
+        }
+        try {
+            validatePassword(password);
+        } catch (AppException e) {
+            throw new IllegalStateException(
+                    "OJ_ADMIN_PASSWORD must be at least 8 characters with a letter and a digit", e);
+        }
+        admin.setPassword(passwordEncoder.encode(password));
+        userRepository.save(admin);
+        endSessions(admin.getId());
+        log.info("Replaced the seed password of user admin with OJ_ADMIN_PASSWORD");
+        return true;
+    }
+
     /** A new credential invalidates refresh tokens now and live access tokens once the transaction commits. */
     private void endSessions(UUID userId) {
         userRepository.lockById(userId);

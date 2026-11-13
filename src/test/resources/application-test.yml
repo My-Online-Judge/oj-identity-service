@@ -54,3 +54,8 @@ openapi:
     server: ${BACKEND_SERVICE:http://localhost:${server.port}}
     title: Identity service
     version: 1.0.0
+# The Postgres tests run the V2 migration, which seeds admin with the published password: AdminPasswordBootstrap
+# replaces it with this, or the context would refuse to start.
+oj:
+  admin:
+    password: Test1Password
