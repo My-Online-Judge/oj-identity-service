@@ -4,3 +4,5 @@
 # reviewed instead of lasting forever.
 CVE-2026-47884 exp:2027-01-31
 CVE-2026-47890 exp:2027-01-31
+# CVE-2026-59313 (SSE stream corruption) is in the functional web framework only (RouterFunction, ServerResponse.sse); no code here uses it.
+CVE-2026-59313 exp:2027-01-31
