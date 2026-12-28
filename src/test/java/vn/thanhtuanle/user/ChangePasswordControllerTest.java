@@ -41,6 +41,7 @@ class ChangePasswordControllerTest {
 
     @Autowired MockMvc mockMvc;
     @MockBean UserService userService;
+    @MockBean UserImportService userImportService;
     @MockBean JwtDecoder jwtDecoder;
     @MockBean UserDetailsService userDetailsService;
 

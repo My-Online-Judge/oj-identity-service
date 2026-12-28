@@ -33,6 +33,8 @@ public enum ErrorCode implements ErrorCodeSpec {
     USER_SELF_MODIFY("You cannot change your own roles, status, or delete your own account", HttpStatus.CONFLICT),
     USERNAME_INVALID("Username must be 3-32 characters: letters, digits, or underscore", HttpStatus.BAD_REQUEST),
     PASSWORD_INVALID("Password must be at least 8 characters and include letters and digits", HttpStatus.BAD_REQUEST),
+    PASSWORD_TOO_LONG("Password must be at most 72 bytes", HttpStatus.BAD_REQUEST),
+    NAME_INVALID("Display name must be 1-100 characters", HttpStatus.BAD_REQUEST),
     PASSWORD_UNCHANGED("New password must differ from the current one", HttpStatus.BAD_REQUEST),
     EMAIL_INVALID("Email is not valid", HttpStatus.BAD_REQUEST),
     USER_STATUS_INVALID("Status must be ACTIVE or DISABLED", HttpStatus.BAD_REQUEST),
@@ -46,6 +48,10 @@ public enum ErrorCode implements ErrorCodeSpec {
     CONTACT_RATE_LIMITED("Too many messages from this address. Try again later", HttpStatus.TOO_MANY_REQUESTS),
     CONTACT_UNAVAILABLE("Messages can't be sent right now. Try again later", HttpStatus.SERVICE_UNAVAILABLE),
     CONTACT_NOT_FOUND("Message not found", HttpStatus.NOT_FOUND),
+    PASSWORD_RESET_RATE_LIMITED("Too many reset requests. Try again later", HttpStatus.TOO_MANY_REQUESTS),
+    PASSWORD_RESET_UNAVAILABLE("Password reset by email is not available. Contact an admin", HttpStatus.SERVICE_UNAVAILABLE),
+    PASSWORD_RESET_INVALID("This reset link has expired or was already used. Ask for a new one", HttpStatus.BAD_REQUEST),
+    USERS_IMPORT_INVALID("Some rows are not valid, so no account was created", HttpStatus.BAD_REQUEST),
     ACCOUNT_BUSY("This account is busy. Try again in a moment", HttpStatus.SERVICE_UNAVAILABLE),
     UNCATEGORIZED_EXCEPTION("Uncategorized error", HttpStatus.INTERNAL_SERVER_ERROR);
 

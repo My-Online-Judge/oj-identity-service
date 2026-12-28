@@ -13,6 +13,7 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import vn.thanhtuanle.auth.Caller;
 import vn.thanhtuanle.auth.SessionRevoker;
+import vn.thanhtuanle.auth.TokenHasher;
 import vn.thanhtuanle.common.enums.UserStatus;
 import vn.thanhtuanle.oj.common.web.error.AppException;
 import vn.thanhtuanle.common.exception.ErrorCode;
@@ -31,9 +32,11 @@ import vn.thanhtuanle.user.dto.UpdateUserRequest;
 import vn.thanhtuanle.user.dto.UserResponse;
 import vn.thanhtuanle.user.mapper.UserMapper;
 
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -46,6 +49,9 @@ public class UserService {
     private static final String SYS_ROOT = "SYS_ROOT";
     private static final Pattern USERNAME = Pattern.compile("^[a-zA-Z0-9_]{3,32}$");
     private static final Pattern EMAIL = Pattern.compile("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$");
+    private static final int EMAIL_MAX = 254;
+    private static final int NAME_MAX = 100;
+    private static final int PASSWORD_MAX_BYTES = 72;
 
     private final UserRepository userRepository;
     private final RoleRepository roleRepository;
@@ -112,30 +118,16 @@ public class UserService {
 
     @Transactional
     public UserResponse create(CreateUserRequest req) {
-        String username = req.getUsername() == null ? "" : req.getUsername().trim();
-        if (!USERNAME.matcher(username).matches()) {
-            throw new AppException(ErrorCode.USERNAME_INVALID);
-        }
-        // Live accounts only and in any case, like V6's unique indexes: a deleted account's name may be taken again.
-        if (userRepository.existsLiveByUsername(username)) {
-            throw new AppException(ErrorCode.USERNAME_EXISTED);
-        }
-        String email = req.getEmail() == null ? "" : req.getEmail().trim();
-        if (!EMAIL.matcher(email).matches()) {
-            throw new AppException(ErrorCode.EMAIL_INVALID);
-        }
-        if (userRepository.existsLiveByEmail(email)) {
-            throw new AppException(ErrorCode.EMAIL_EXISTED);
-        }
-        validatePassword(req.getPassword());
+        checkNewUser(req.getUsername(), req.getName(), req.getEmail(), req.getPassword());
+        String username = req.getUsername().trim();
 
         Set<Role> roles = resolveRoles(req.getRoleIds());
         int status = req.getStatus() == null ? UserStatus.ACTIVE.getValue() : activeOrDisabled(req.getStatus());
 
         User user = User.builder()
                 .username(username)
-                .name(req.getName() == null ? null : req.getName().trim())
-                .email(email)
+                .name(cleanName(req.getName()))
+                .email(req.getEmail().trim())
                 .password(passwordEncoder.encode(req.getPassword()))
                 .status(status)
                 .enabledMfa(false)
@@ -147,17 +139,49 @@ public class UserService {
         return userMapper.toResponse(user);
     }
 
+    /** The rules of a new account, whether an admin creates one or imports many ({@link UserImportService}). */
+    void checkNewUser(String rawUsername, String name, String rawEmail, String password) {
+        String username = rawUsername == null ? "" : rawUsername.trim();
+        if (!USERNAME.matcher(username).matches()) {
+            throw new AppException(ErrorCode.USERNAME_INVALID);
+        }
+        // Live accounts only and in any case, like V6's unique indexes: a deleted account's name may be taken again.
+        if (userRepository.existsLiveByUsername(username)) {
+            throw new AppException(ErrorCode.USERNAME_EXISTED);
+        }
+        String email = rawEmail == null ? "" : rawEmail.trim();
+        if (!isEmail(email)) {
+            throw new AppException(ErrorCode.EMAIL_INVALID);
+        }
+        if (userRepository.existsLiveByEmail(email)) {
+            throw new AppException(ErrorCode.EMAIL_EXISTED);
+        }
+        cleanName(name);
+        validatePassword(password);
+    }
+
     // ----- update -----
+
+    /** The signed-in user's own display name (SYS_ROOT included). Other services show the old one for up to 5 minutes. */
+    @Transactional
+    public UserResponse updateOwnProfile(String name) {
+        if (name == null || name.isBlank()) {
+            throw new AppException(ErrorCode.NAME_INVALID);
+        }
+        User user = getCurrentUser();
+        user.setName(cleanName(name));
+        return userMapper.toResponse(userRepository.save(user));
+    }
 
     @Transactional
     public UserResponse update(UUID id, UpdateUserRequest req) {
         User user = loadModifiable(id);
         if (req.getName() != null) {
-            user.setName(req.getName().trim());
+            user.setName(cleanName(req.getName()));
         }
         if (req.getEmail() != null) {
             String email = req.getEmail().trim();
-            if (!EMAIL.matcher(email).matches()) {
+            if (!isEmail(email)) {
                 throw new AppException(ErrorCode.EMAIL_INVALID);
             }
             if (userRepository.existsLiveByEmailAndIdNot(email, id)) {
@@ -208,6 +232,34 @@ public class UserService {
         userRepository.save(user);
         endSessions(user.getId());
         log.info("Reset password for user {}", user.getUsername());
+    }
+
+    /** Whether "forgot password" may work for this account: a live one with a password that is not the root admin's. */
+    public static boolean mayResetByEmail(User user) {
+        return Objects.equals(user.getStatus(), UserStatus.ACTIVE.getValue()) && user.getPassword() != null
+                && !hasSysRoot(user);
+    }
+
+    /** Changes with the account's password and email, and tells neither. */
+    public static String credentialFingerprint(User user) {
+        return TokenHasher.sha256Hex(user.getPassword() + "\n" + user.getEmail());
+    }
+
+    /**
+     * Sets a new password for whoever followed a reset link, and ends every session. {@code fingerprint} is
+     * {@link #credentialFingerprint} when the link was made: a password or email changed since makes the link invalid.
+     */
+    @Transactional
+    public void resetForgottenPassword(UUID id, String fingerprint, String newPassword) {
+        validatePassword(newPassword);
+        User user = userRepository.lockById(id)
+                .filter(UserService::mayResetByEmail)
+                .filter(u -> credentialFingerprint(u).equals(fingerprint))
+                .orElseThrow(() -> new AppException(ErrorCode.PASSWORD_RESET_INVALID));
+        user.setPassword(passwordEncoder.encode(newPassword));
+        userRepository.save(user);
+        endSessions(user.getId());
+        log.info("User {} reset their password by email", user.getUsername());
     }
 
     /**
@@ -347,10 +399,30 @@ public class UserService {
         return roles;
     }
 
-    private static void validatePassword(String password) {
+    private static boolean isEmail(String email) {
+        return email.length() <= EMAIL_MAX && EMAIL.matcher(email).matches();
+    }
+
+    /** Trimmed, null for none. Refuses what the column or a page cannot take: over {@link #NAME_MAX}, control characters. */
+    static String cleanName(String name) {
+        if (name == null || name.isBlank()) {
+            return null;
+        }
+        String clean = name.trim();
+        if (clean.length() > NAME_MAX || clean.chars().anyMatch(Character::isISOControl)) {
+            throw new AppException(ErrorCode.NAME_INVALID);
+        }
+        return clean;
+    }
+
+    public static void validatePassword(String password) {
         String pwd = password == null ? "" : password;
         if (pwd.length() < 8 || !pwd.matches(".*[a-zA-Z].*") || !pwd.matches(".*\\d.*")) {
             throw new AppException(ErrorCode.PASSWORD_INVALID);
+        }
+        // BCrypt reads no further, and Spring's encoder refuses more.
+        if (pwd.getBytes(StandardCharsets.UTF_8).length > PASSWORD_MAX_BYTES) {
+            throw new AppException(ErrorCode.PASSWORD_TOO_LONG);
         }
     }
 

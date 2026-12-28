@@ -8,6 +8,7 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import vn.thanhtuanle.oj.common.web.error.OjExceptionHandler;
 import vn.thanhtuanle.oj.common.web.payload.ApiResponse;
+import vn.thanhtuanle.user.ImportRejectedException;
 
 /**
  * identity-service answers errors with the handlers every OJ service shares. A login or password-change refusal is a
@@ -16,6 +17,14 @@ import vn.thanhtuanle.oj.common.web.payload.ApiResponse;
 @Slf4j
 @RestControllerAdvice
 public class GlobalExceptionHandler extends OjExceptionHandler {
+
+    @ExceptionHandler(ImportRejectedException.class)
+    public ResponseEntity<ApiResponse<Object>> handleImportRejected(ImportRejectedException ex) {
+        log.warn("User import refused: {}", ex.getMessage());
+        ApiResponse<Object> body = ApiResponse.error(ErrorCode.USERS_IMPORT_INVALID);
+        body.setErrors(ex.getErrors());
+        return ResponseEntity.badRequest().body(body);
+    }
 
     /**
      * A write that a unique index on users refused (a username or email taken in another case, or a write that raced

@@ -21,7 +21,9 @@ import vn.thanhtuanle.common.constant.Routes;
 import vn.thanhtuanle.oj.common.web.payload.ApiResponse;
 import vn.thanhtuanle.user.dto.ChangePasswordRequest;
 import vn.thanhtuanle.user.dto.CreateUserRequest;
+import vn.thanhtuanle.user.dto.ImportUsersRequest;
 import vn.thanhtuanle.user.dto.ResetPasswordRequest;
+import vn.thanhtuanle.user.dto.UpdateProfileRequest;
 import vn.thanhtuanle.user.dto.UpdateUserRequest;
 import vn.thanhtuanle.user.dto.UpdateUserRolesRequest;
 import vn.thanhtuanle.user.dto.UpdateUserStatusRequest;
@@ -36,6 +38,7 @@ import java.util.UUID;
 public class UserController {
 
     private final UserService userService;
+    private final UserImportService userImportService;
     private final AuthCookies authCookies;
 
     @Operation(summary = "Change my own password; ends every session, so sign in again")
@@ -46,6 +49,13 @@ public class UserController {
         userService.changeOwnPassword(request.getCurrentPassword(), request.getNewPassword());
         authCookies.clearSession(response);
         return ApiResponse.success();
+    }
+
+    @Operation(summary = "Change my own display name")
+    @PutMapping(Routes.USERS + "/me")
+    @PreAuthorize("isAuthenticated()")
+    public ApiResponse<UserResponse> updateOwnProfile(@RequestBody UpdateProfileRequest request) {
+        return ApiResponse.success(userService.updateOwnProfile(request.name()));
     }
 
     @Operation(summary = "List users with filters (admin)")
@@ -74,6 +84,13 @@ public class UserController {
     @PreAuthorize("hasAuthority('user:create')")
     public ApiResponse<UserResponse> create(@RequestBody CreateUserRequest request) {
         return ApiResponse.created(userService.create(request));
+    }
+
+    @Operation(summary = "Create up to 100 USER accounts, all or none (admin)")
+    @PostMapping(Routes.USERS + "/import")
+    @PreAuthorize("hasAuthority('user:create')")
+    public ApiResponse<Integer> importUsers(@Valid @RequestBody ImportUsersRequest request) {
+        return ApiResponse.created(userImportService.create(request.users()));
     }
 
     @Operation(summary = "Update a user's profile (admin)")

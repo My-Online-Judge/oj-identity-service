@@ -3,6 +3,14 @@ package vn.thanhtuanle.common.util;
 import jakarta.servlet.http.HttpServletRequest;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -20,28 +28,13 @@ class ClientMetaTest {
         return req;
     }
 
-    private static java.security.cert.X509Certificate[] gatewayChain() {
-        try {
-            return new java.security.cert.X509Certificate[] {ClientIpResolverTest.cert("api-gateway.crt")};
-        } catch (Exception e) {
+    private static X509Certificate[] gatewayChain() {
+        try (InputStream in = Files.newInputStream(Path.of("src/test/resources/tls/api-gateway.crt"))) {
+            return new X509Certificate[] {
+                    (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(in)};
+        } catch (IOException | CertificateException e) {
             throw new IllegalStateException(e);
         }
-    }
-
-    @Test
-    void resolve_prefersFirstHopOfXForwardedFor() {
-        HttpServletRequest req = mock(HttpServletRequest.class);
-        when(req.getHeader("X-Forwarded-For")).thenReturn("1.2.3.4, 10.0.0.1");
-        when(req.getAttribute("jakarta.servlet.request.X509Certificate")).thenReturn(gatewayChain());
-        assertThat(ClientIpResolver.resolve(req)).isEqualTo("1.2.3.4");
-    }
-
-    @Test
-    void resolve_fallsBackToRemoteAddr() {
-        HttpServletRequest req = mock(HttpServletRequest.class);
-        when(req.getHeader("X-Forwarded-For")).thenReturn(null);
-        when(req.getRemoteAddr()).thenReturn("9.9.9.9");
-        assertThat(ClientIpResolver.resolve(req)).isEqualTo("9.9.9.9");
     }
 
     @Test

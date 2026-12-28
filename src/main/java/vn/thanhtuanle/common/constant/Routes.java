@@ -13,4 +13,5 @@ public class Routes {
     public static final String USERS = BASE_API + "/users";
     public static final String SECURITY = BASE_API + "/security";
     public static final String CONTACT = BASE_API + "/contact";
+    public static final String AUDIT = BASE_API + "/audit/identity";
 }
