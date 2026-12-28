@@ -43,6 +43,7 @@ class LoginRateLimiterTest {
     private static final ClientMeta META = new ClientMeta("1.2.3.4", "dev-1", "probe/1.0");
 
     @Mock StringRedisTemplate redis;
+    @Mock AccessBanService bans;
     @Mock ValueOperations<String, String> valueOps;
 
     SimpleMeterRegistry registry;
@@ -52,7 +53,7 @@ class LoginRateLimiterTest {
     void setUp() {
         registry = new SimpleMeterRegistry();
         when(redis.opsForValue()).thenReturn(valueOps);
-        limiter = new LoginRateLimiter(redis, registry, 30, 50);
+        limiter = new LoginRateLimiter(redis, registry, bans, 30, 50);
     }
 
     private double fallbacks() {
@@ -95,14 +96,14 @@ class LoginRateLimiterTest {
         limiter.recordFailure(new Attempt("alice", "1.2.3.4", 5, 50));
 
         // A failure's lock is told apart from a probe's, so a probe that succeeds later cannot lift it.
-        verify(valueOps).set(eq("oj:rl:lock:pair:alice|1.2.3.4"), startsWith("fail:"), eq(Duration.ofMinutes(15)));
-        verify(valueOps).set(eq("oj:rl:lock:account:alice"), startsWith("fail:"), eq(Duration.ofMinutes(15)));
+        verify(valueOps).set(eq("oj:rl:lock:pair:alice|1.2.3.4"), startsWith("fail:"), eq(Duration.ofMinutes(5)));
+        verify(valueOps).set(eq("oj:rl:lock:account:alice"), startsWith("fail:"), eq(Duration.ofHours(1)));
     }
 
     @Test
     @SuppressWarnings("unchecked")
     void aFailureIsCountedForItsAddress_whichLocksAtTheConfiguredLimit() {
-        new LoginRateLimiter(redis, registry, 300, 50).recordFailure(new Attempt("alice", "1.2.3.4", 1, 1));
+        new LoginRateLimiter(redis, registry, bans, 300, 50).recordFailure(new Attempt("alice", "1.2.3.4", 1, 1));
 
         ArgumentCaptor<List<String>> keys = ArgumentCaptor.forClass(List.class);
         ArgumentCaptor<Object[]> args = ArgumentCaptor.forClass(Object[].class);
@@ -113,29 +114,29 @@ class LoginRateLimiterTest {
         assertThat(args.getValue()[0]).isEqualTo("300");
         assertThat(args.getValue()[1]).isEqualTo("300000");
         assertThat((String) args.getValue()[2]).startsWith("fail:");
-        assertThat(args.getValue()[3]).isEqualTo("900000");
+        assertThat(args.getValue()[3]).isEqualTo("300000");
     }
 
     @Test
     void anIpLimitOfZeroRefusesToStart() {
-        assertThatThrownBy(() -> new LoginRateLimiter(redis, registry, 0, 50))
+        assertThatThrownBy(() -> new LoginRateLimiter(redis, registry, bans, 0, 50))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("oj.login.ip-limit (OJ_LOGIN_IP_LIMIT) must be at least 1, was 0");
     }
 
     @Test
     void anAccountLimitBelowOneRefusesToStart() {
-        assertThatThrownBy(() -> new LoginRateLimiter(redis, registry, 30, 0))
+        assertThatThrownBy(() -> new LoginRateLimiter(redis, registry, bans, 30, 0))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("oj.login.account-limit (OJ_LOGIN_ACCOUNT_LIMIT) must be at least 1, was 0");
-        assertThatThrownBy(() -> new LoginRateLimiter(redis, registry, 30, -1))
+        assertThatThrownBy(() -> new LoginRateLimiter(redis, registry, bans, 30, -1))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("oj.login.account-limit (OJ_LOGIN_ACCOUNT_LIMIT) must be at least 1, was -1");
     }
 
     @Test
     void limitsOfOneStart() {
-        assertThatCode(() -> new LoginRateLimiter(redis, registry, 1, 1)).doesNotThrowAnyException();
+        assertThatCode(() -> new LoginRateLimiter(redis, registry, bans, 1, 1)).doesNotThrowAnyException();
     }
 
     /** A password change takes its place before BCrypt runs: one dimension, its own key, no address lock. */
@@ -173,14 +174,14 @@ class LoginRateLimiterTest {
     }
 
     @Test
-    void theWrongCurrentPasswordThatReachesTheLimitLocksFor15Minutes() {
+    void theWrongCurrentPasswordThatReachesTheLimitLocksFor5Minutes() {
         UUID userId = UUID.randomUUID();
 
         limiter.recordPasswordChangeFailure(new PasswordChangeAttempt(userId, 4, false, null));
         verify(valueOps, never()).set(anyString(), anyString(), any(Duration.class));
 
         limiter.recordPasswordChangeFailure(new PasswordChangeAttempt(userId, 5, false, null));
-        verify(valueOps).set(eq("oj:rl:lock:pwchange:" + userId), startsWith("fail:"), eq(Duration.ofMinutes(15)));
+        verify(valueOps).set(eq("oj:rl:lock:pwchange:" + userId), startsWith("fail:"), eq(Duration.ofMinutes(5)));
     }
 
     @Test
@@ -188,7 +189,7 @@ class LoginRateLimiterTest {
     void aReservationChecksTheAddressForALock_butTakesNoPlaceInItsCounter() {
         scriptAnswers(List.of(1L, 3L, 12L, 0L, 0L));
 
-        limiter.reserve("alice", META);
+        limiter.reserve("alice", META, null);
 
         ArgumentCaptor<List<String>> keys = ArgumentCaptor.forClass(List.class);
         verify(redis).execute(any(RedisScript.class), keys.capture(), any(Object[].class));
@@ -202,7 +203,7 @@ class LoginRateLimiterTest {
     void aReservationReturnsTheCountsOfThisAttempt() {
         scriptAnswers(List.of(1L, 3L, 12L, 0L, 0L));
 
-        Attempt attempt = limiter.reserve("alice", META);
+        Attempt attempt = limiter.reserve("alice", META, null);
 
         assertThat(attempt).isEqualTo(new Attempt("alice", "1.2.3.4", 3, 12));
     }
@@ -211,7 +212,7 @@ class LoginRateLimiterTest {
     void aReservationThatWentOverALimitIsItsProbe_andKnowsItsLock() {
         scriptAnswers(List.of(1L, 6L, 12L, 1L, 0L));
 
-        Attempt attempt = limiter.reserve("alice", META);
+        Attempt attempt = limiter.reserve("alice", META, null);
 
         assertThat(attempt.pairCount()).isEqualTo(6);
         assertThat(attempt.accountCount()).isEqualTo(12);
@@ -227,7 +228,7 @@ class LoginRateLimiterTest {
     void probeTokensAreUnique() {
         scriptAnswers(List.of(1L, 6L, 12L, 1L, 0L));
 
-        assertThat(limiter.reserve("alice", META).probeToken()).isNotEqualTo(limiter.reserve("alice", META).probeToken());
+        assertThat(limiter.reserve("alice", META, null).probeToken()).isNotEqualTo(limiter.reserve("alice", META, null).probeToken());
     }
 
     @Test
@@ -235,7 +236,7 @@ class LoginRateLimiterTest {
         scriptAnswers(List.of(0L, 29_001L));
 
         // A RateLimitedException, so the shared handler answers 429 with this Retry-After.
-        assertThatThrownBy(() -> limiter.reserve("alice", META))
+        assertThatThrownBy(() -> limiter.reserve("alice", META, null))
                 .isInstanceOfSatisfying(RateLimitedException.class, e -> {
                     assertThat(e.getErrorCode()).isEqualTo(ErrorCode.RATE_LIMITED);
                     assertThat(e.getRetryAfterSeconds()).isEqualTo(30);
@@ -248,7 +249,7 @@ class LoginRateLimiterTest {
         when(redis.execute(any(RedisScript.class), anyList(), any(Object[].class)))
                 .thenThrow(new RedisConnectionFailureException("redis down"));
 
-        assertThatCode(() -> limiter.reserve("alice", META)).doesNotThrowAnyException();
+        assertThatCode(() -> limiter.reserve("alice", META, null)).doesNotThrowAnyException();
         // Counted, so the RedisUnavailable alert covers identity like the gateway and submission.
         assertThat(fallbacks()).isEqualTo(1);
     }
@@ -263,7 +264,7 @@ class LoginRateLimiterTest {
         when(redis.hasKey(any())).thenThrow(down);
         UUID userId = UUID.randomUUID();
 
-        Attempt unreserved = limiter.reserve("alice", META);
+        Attempt unreserved = limiter.reserve("alice", META, null);
         assertThat(unreserved.pairCount()).isZero();
         assertThat(limiter.recordFailure(new Attempt("alice", "1.2.3.4", 5, 1))).isEqualTo(Duration.ofSeconds(4));
         assertThatCode(() -> limiter.recordSuccess(new Attempt("alice", "1.2.3.4", 1, 1)))
@@ -282,6 +283,6 @@ class LoginRateLimiterTest {
 
     @Test
     void lockSecondsConstant_matchesLockTtl() {
-        assertThat(LoginRateLimiter.LOCK_SECONDS).isEqualTo(900);
+        assertThat(LoginRateLimiter.LONGEST_LOCK_SECONDS).isEqualTo(3600);
     }
 }

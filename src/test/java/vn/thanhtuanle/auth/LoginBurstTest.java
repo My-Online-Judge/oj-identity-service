@@ -176,7 +176,7 @@ class LoginBurstTest {
     @Test
     void afterTheAccountLockExpiresTheRightPasswordSignsIn() {
         String username = seedUser();
-        // Fifty failures this hour; their 15-minute lock has run out.
+        // Fifty failures this hour; their lock is gone while the counter is not.
         redis.opsForValue().set("oj:rl:login:account:" + username, "50", Duration.ofMinutes(40));
 
         AuthResponse tokens = authService.authenticateWithPassword(username, "Secret123", META);

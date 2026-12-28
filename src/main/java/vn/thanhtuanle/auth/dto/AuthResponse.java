@@ -19,6 +19,9 @@ public class AuthResponse {
     @JsonProperty("refreshToken")
     private String refreshToken;
 
+    /** For the trusted-device cookie; null when this response sets none (a refresh, an account without a password). */
+    private String deviceToken;
+
     private boolean mfaEnabled;
     private String secretImageUri;
 }

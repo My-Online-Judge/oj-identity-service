@@ -26,6 +26,7 @@ import vn.thanhtuanle.repository.TokenRepository;
 import vn.thanhtuanle.security.LoginAttemptService;
 import vn.thanhtuanle.oj.common.web.error.RateLimitedException;
 import vn.thanhtuanle.security.LoginRateLimiter;
+import vn.thanhtuanle.security.TrustedDeviceService;
 import vn.thanhtuanle.security.LoginRateLimiter.Attempt;
 import org.springframework.test.util.ReflectionTestUtils;
 import vn.thanhtuanle.user.RoleRepository;
@@ -62,6 +63,7 @@ class AuthServicePasswordLoginTest {
     @Mock LoginRateLimiter loginRateLimiter;
     @Mock LoginAttemptService loginAttemptService;
     @Mock Sleeper sleeper;
+    @Mock TrustedDeviceService trustedDevices;
 
     private final PlatformTransactionManager transactionManager = mock(PlatformTransactionManager.class);
     @Spy TransactionTemplate transactionTemplate = new TransactionTemplate(transactionManager);
@@ -77,7 +79,7 @@ class AuthServicePasswordLoginTest {
 
     @BeforeEach
     void reservesEveryAttempt() {
-        lenient().when(loginRateLimiter.reserve("admin", META)).thenReturn(ATTEMPT);
+        lenient().when(loginRateLimiter.reserve("admin", META, null)).thenReturn(ATTEMPT);
     }
 
     private User admin(Integer status, String password) {
@@ -134,13 +136,14 @@ class AuthServicePasswordLoginTest {
     }
 
     @Test
-    void unknownUser_sameGenericError_neverChecksPassword() {
+    void unknownUser_sameGenericError_afterOnePasswordCheck() {
         when(userRepository.findByUsername("ghost")).thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> authService.authenticateWithPassword("ghost", "x", META))
                 .isInstanceOfSatisfying(AppException.class,
                         e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.USER_NOT_EXISTED));
-        verify(passwordEncoder, never()).matches(any(), any());
+        // The check costs what a real one costs, so the answer's time does not say whether the account exists.
+        verify(passwordEncoder).matches(eq("x"), any());
     }
 
     @Test
@@ -150,6 +153,7 @@ class AuthServicePasswordLoginTest {
 
         assertThatThrownBy(() -> authService.authenticateWithPassword("admin", "x", META))
                 .isInstanceOf(AppException.class);
+        verify(passwordEncoder).matches(eq("x"), any());
         verify(jwtUtil, never()).generateToken(any(), anyLong());
     }
 
@@ -166,7 +170,7 @@ class AuthServicePasswordLoginTest {
 
         // The reservation taken before the password check is handed back: a success is not a failure.
         InOrder order = inOrder(loginRateLimiter, passwordEncoder);
-        order.verify(loginRateLimiter).reserve("admin", META);
+        order.verify(loginRateLimiter).reserve("admin", META, null);
         order.verify(passwordEncoder).matches("secret", HASH);
         order.verify(loginRateLimiter).recordSuccess(ATTEMPT);
         verify(loginRateLimiter, never()).recordFailure(any());
@@ -231,7 +235,7 @@ class AuthServicePasswordLoginTest {
     @Test
     void aRefusedReservation_neverReachesTheDatabaseOrBCrypt() {
         // Locked, or five attempts of this pair already in flight.
-        when(loginRateLimiter.reserve("admin", META)).thenThrow(new RateLimitedException(ErrorCode.RATE_LIMITED, 300));
+        when(loginRateLimiter.reserve("admin", META, null)).thenThrow(new RateLimitedException(ErrorCode.RATE_LIMITED, 300));
 
         assertThatThrownBy(() -> authService.authenticateWithPassword("admin", "secret", META))
                 .isInstanceOfSatisfying(AppException.class,

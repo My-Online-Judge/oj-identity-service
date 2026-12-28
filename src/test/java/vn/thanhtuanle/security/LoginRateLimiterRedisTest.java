@@ -39,6 +39,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 /**
  * The lockout against a real Redis. Every attempt reserves its place in the pair and account counters before the
@@ -55,6 +62,7 @@ class LoginRateLimiterRedisTest {
     private static LettuceConnectionFactory connections;
     private static StringRedisTemplate redis;
 
+    private final AccessBanService bans = mock(AccessBanService.class);
     private LoginRateLimiter limiter;
 
     @BeforeAll
@@ -75,7 +83,7 @@ class LoginRateLimiterRedisTest {
             connection.serverCommands().flushAll();
             return null;
         });
-        limiter = new LoginRateLimiter(redis, new SimpleMeterRegistry(), 30, 50);
+        limiter = new LoginRateLimiter(redis, new SimpleMeterRegistry(), bans, 30, 50);
     }
 
     private static ClientMeta from(String ip) {
@@ -84,7 +92,7 @@ class LoginRateLimiterRedisTest {
 
     /** One failed login: reserve, then the wrong password. */
     private Duration fail(String username, String ip) {
-        return limiter.recordFailure(limiter.reserve(username, from(ip)));
+        return limiter.recordFailure(limiter.reserve(username, from(ip), null));
     }
 
     private void fail(String username, String ip, int times) {
@@ -94,22 +102,22 @@ class LoginRateLimiterRedisTest {
     }
 
     private void assertRefused(String username, String ip) {
-        assertThatThrownBy(() -> limiter.reserve(username, from(ip)))
+        assertThatThrownBy(() -> limiter.reserve(username, from(ip), null))
                 .isInstanceOfSatisfying(RateLimitedException.class, e -> {
                     assertThat(e.getErrorCode()).isEqualTo(ErrorCode.RATE_LIMITED);
-                    // Only a lock refuses, so Retry-After is never above the lock's 15 minutes.
-                    assertThat(e.getRetryAfterSeconds()).isBetween(1L, LoginRateLimiter.LOCK_SECONDS);
+                    // Only a lock refuses, so Retry-After is never above the longest lock.
+                    assertThat(e.getRetryAfterSeconds()).isBetween(1L, LoginRateLimiter.LONGEST_LOCK_SECONDS);
                 });
     }
 
     private void assertRetryAfter(String username, String ip, long atLeast, long atMost) {
-        assertThatThrownBy(() -> limiter.reserve(username, from(ip)))
+        assertThatThrownBy(() -> limiter.reserve(username, from(ip), null))
                 .isInstanceOfSatisfying(RateLimitedException.class, e ->
                         assertThat(e.getRetryAfterSeconds()).isBetween(atLeast, atMost));
     }
 
     private void assertAllowed(String username, String ip) {
-        assertThatCode(() -> limiter.reserve(username, from(ip))).doesNotThrowAnyException();
+        assertThatCode(() -> limiter.reserve(username, from(ip), null)).doesNotThrowAnyException();
     }
 
     private long ttl(String key) {
@@ -136,18 +144,18 @@ class LoginRateLimiterRedisTest {
     void aBurstGetsThePairLimitPlusOneProbe_thenEveryAttemptIsRefusedBeforeItsPasswordIsChecked() {
         // Five attempts reserved, none answered yet: a burst that all passed one look at the locks.
         for (int i = 1; i <= 5; i++) {
-            assertThat(limiter.reserve("alice", from("10.0.0.1")).pairCount()).isEqualTo(i);
+            assertThat(limiter.reserve("alice", from("10.0.0.1"), null).pairCount()).isEqualTo(i);
         }
         assertThat(redis.hasKey("oj:rl:lock:pair:alice|10.0.0.1")).isFalse();
 
         // The sixth goes over the limit: it locks the pair in the same step and is let through as the one probe.
-        Attempt probe = limiter.reserve("alice", from("10.0.0.1"));
+        Attempt probe = limiter.reserve("alice", from("10.0.0.1"), null);
         assertThat(probe.pairCount()).isEqualTo(6);
-        // A probe's lock only outlives the probe if identity dies mid-probe, so it lasts 60 s, not 15 minutes.
+        // A probe's lock only outlives the probe if identity dies mid-probe, so it lasts 60 s, not the full lock.
         assertThat(ttl("oj:rl:lock:pair:alice|10.0.0.1")).isBetween(50L, 60L);
         assertThat(value("oj:rl:lock:pair:alice|10.0.0.1")).startsWith("probe:").isEqualTo(probe.probeToken());
 
-        // Refused while the probe is in flight: it usually settles within a second, so "retry in 2 s", not 15 min.
+        // Refused while the probe is in flight: it usually settles within a second, so "retry in 2 s", not in 5 min.
         assertRetryAfter("alice", "10.0.0.1", 2, 2);
         assertThat(value("oj:rl:login:pair:alice|10.0.0.1")).isEqualTo("6");
     }
@@ -164,7 +172,7 @@ class LoginRateLimiterRedisTest {
                 String username = "student" + i;
                 results.add(pool.submit(() -> {
                     start.await();
-                    return limiter.reserve(username, from("10.0.0.1"));
+                    return limiter.reserve(username, from("10.0.0.1"), null);
                 }));
             }
             start.countDown();
@@ -187,30 +195,30 @@ class LoginRateLimiterRedisTest {
     void anAddressCountsFailuresOnly() {
         fail("alice", "10.0.0.1", 2);
         for (int i = 0; i < 100; i++) {
-            limiter.recordSuccess(limiter.reserve("student" + i, from("10.0.0.1")));
+            limiter.recordSuccess(limiter.reserve("student" + i, from("10.0.0.1"), null));
         }
-        Attempt inFlight = limiter.reserve("bob", from("10.0.0.1"));
+        Attempt inFlight = limiter.reserve("bob", from("10.0.0.1"), null);
 
         assertThat(value("oj:rl:login:ip:10.0.0.1")).isEqualTo("2");
         assertThat(inFlight.pairCount()).isEqualTo(1);
     }
 
     @Test
-    void aProbeLock_expiresAfterSixtySeconds_butAFailedProbeLeavesAFifteenMinuteFailLock() {
+    void aProbeLock_expiresAfterSixtySeconds_butAFailedProbeLeavesAFullFailLock() {
         for (int i = 1; i <= 5; i++) {
-            limiter.reserve("alice", from("10.0.0.1"));
+            limiter.reserve("alice", from("10.0.0.1"), null);
         }
-        Attempt probe = limiter.reserve("alice", from("10.0.0.1"));
+        Attempt probe = limiter.reserve("alice", from("10.0.0.1"), null);
         assertThat(probe.pairProbe()).isTrue();
         assertThat(ttl("oj:rl:lock:pair:alice|10.0.0.1")).isLessThanOrEqualTo(60L);
         assertRetryAfter("alice", "10.0.0.1", 2, 2);
 
-        // The probe's password is wrong: its lock becomes a failure's, for the full 15 minutes.
+        // The probe's password is wrong: its lock becomes a failure's, for the full 5 minutes.
         limiter.recordFailure(probe);
 
         assertThat(value("oj:rl:lock:pair:alice|10.0.0.1")).startsWith("fail:");
-        assertThat(ttl("oj:rl:lock:pair:alice|10.0.0.1")).isBetween(890L, 900L);
-        assertRetryAfter("alice", "10.0.0.1", 899, 900);
+        assertThat(ttl("oj:rl:lock:pair:alice|10.0.0.1")).isBetween(290L, 300L);
+        assertRetryAfter("alice", "10.0.0.1", 299, 300);
     }
 
     @Test
@@ -218,7 +226,7 @@ class LoginRateLimiterRedisTest {
         fail("alice", "10.0.0.1", 5);
         assertThat(value("oj:rl:lock:pair:alice|10.0.0.1")).startsWith("fail:");
 
-        assertRetryAfter("alice", "10.0.0.1", 899, 900);
+        assertRetryAfter("alice", "10.0.0.1", 299, 300);
 
         // A lock written before locks carried a token ("1") is a failure's lock too.
         redis.opsForValue().set("oj:rl:lock:ip:10.0.0.9", "1", Duration.ofSeconds(120));
@@ -227,18 +235,18 @@ class LoginRateLimiterRedisTest {
 
     /**
      * A probe's lock and a failure's lock refusing the same attempt: the answer is the longest wait, so a failure's
-     * 15 minutes are never hidden behind a probe's "retry in 2 s", whichever key comes first; and a failure's lock with
+     * 5 minutes are never hidden behind a probe's "retry in 2 s", whichever key comes first; and a failure's lock with
      * less than 2 s left still answers 2.
      */
     @Test
     void aProbeLockAndAFailureLockRefusingOneAttempt_answerTheLongerWait() {
-        redis.opsForValue().set("oj:rl:lock:pair:alice|10.0.0.1", "fail:x", Duration.ofMinutes(15));
+        redis.opsForValue().set("oj:rl:lock:pair:alice|10.0.0.1", "fail:x", Duration.ofMinutes(5));
         redis.opsForValue().set("oj:rl:lock:account:alice", "probe:y", Duration.ofSeconds(60));
-        assertRetryAfter("alice", "10.0.0.1", 899, 900);
+        assertRetryAfter("alice", "10.0.0.1", 299, 300);
 
         redis.opsForValue().set("oj:rl:lock:account:bob", "probe:y", Duration.ofSeconds(60));
-        redis.opsForValue().set("oj:rl:lock:ip:10.0.0.2", "fail:x", Duration.ofMinutes(15));
-        assertRetryAfter("bob", "10.0.0.2", 899, 900);
+        redis.opsForValue().set("oj:rl:lock:ip:10.0.0.2", "fail:x", Duration.ofMinutes(5));
+        assertRetryAfter("bob", "10.0.0.2", 299, 300);
 
         redis.opsForValue().set("oj:rl:lock:pair:carol|10.0.0.3", "fail:x", Duration.ofSeconds(1));
         redis.opsForValue().set("oj:rl:lock:account:carol", "probe:y", Duration.ofSeconds(60));
@@ -248,17 +256,17 @@ class LoginRateLimiterRedisTest {
     @Test
     void aFailureInFlightThatLocksAgain_survivesTheProbesSuccess() {
         fail("alice", "10.0.0.1", 4);
-        Attempt fifth = limiter.reserve("alice", from("10.0.0.1"));
-        Attempt probe = limiter.reserve("alice", from("10.0.0.1"));
+        Attempt fifth = limiter.reserve("alice", from("10.0.0.1"), null);
+        Attempt probe = limiter.reserve("alice", from("10.0.0.1"), null);
         assertThat(probe.pairProbe()).isTrue();
 
         // The fifth was still being checked when the probe was let through; it fails and locks the pair itself.
         limiter.recordFailure(fifth);
         limiter.recordSuccess(probe);
 
-        // The probe lifts only its own lock: the failure's lock stays for its 15 minutes.
+        // The probe lifts only its own lock: the failure's lock stays for its 5 minutes.
         assertThat(value("oj:rl:lock:pair:alice|10.0.0.1")).startsWith("fail:");
-        assertRetryAfter("alice", "10.0.0.1", 899, 900);
+        assertRetryAfter("alice", "10.0.0.1", 299, 300);
     }
 
     @Test
@@ -272,7 +280,7 @@ class LoginRateLimiterRedisTest {
                 Callable<Boolean> attempt = () -> {
                     start.await();
                     try {
-                        limiter.reserve("alice", from("10.0.0.1"));
+                        limiter.reserve("alice", from("10.0.0.1"), null);
                         return true;
                     } catch (RateLimitedException refused) {
                         return false;
@@ -303,7 +311,7 @@ class LoginRateLimiterRedisTest {
                 Callable<Boolean> attempt = () -> {
                     start.await();
                     try {
-                        limiter.reserve("alice", from(address));
+                        limiter.reserve("alice", from(address), null);
                         return true;
                     } catch (RateLimitedException refused) {
                         return false;
@@ -332,23 +340,23 @@ class LoginRateLimiterRedisTest {
         fail("user29", "10.0.0.1");
 
         assertThat(value("oj:rl:lock:ip:10.0.0.1")).startsWith("fail:");
-        assertThat(ttl("oj:rl:lock:ip:10.0.0.1")).isBetween(890L, 900L);
-        assertRetryAfter("newuser", "10.0.0.1", 899, 900);
+        assertThat(ttl("oj:rl:lock:ip:10.0.0.1")).isBetween(290L, 300L);
+        assertRetryAfter("newuser", "10.0.0.1", 299, 300);
         assertAllowed("newuser", "10.0.0.2");
     }
 
     @Test
     void theIpLimitIsTheConfiguredOne() {
-        LoginRateLimiter lab = new LoginRateLimiter(redis, new SimpleMeterRegistry(), 3, 50);
-        lab.recordFailure(lab.reserve("user0", from("10.0.0.1")));
-        lab.recordFailure(lab.reserve("user1", from("10.0.0.1")));
+        LoginRateLimiter lab = new LoginRateLimiter(redis, new SimpleMeterRegistry(), bans, 3, 50);
+        lab.recordFailure(lab.reserve("user0", from("10.0.0.1"), null));
+        lab.recordFailure(lab.reserve("user1", from("10.0.0.1"), null));
         assertThat(redis.hasKey("oj:rl:lock:ip:10.0.0.1")).isFalse();
 
-        lab.recordFailure(lab.reserve("user2", from("10.0.0.1")));
+        lab.recordFailure(lab.reserve("user2", from("10.0.0.1"), null));
 
-        assertThatThrownBy(() -> lab.reserve("user3", from("10.0.0.1")))
+        assertThatThrownBy(() -> lab.reserve("user3", from("10.0.0.1"), null))
                 .isInstanceOfSatisfying(RateLimitedException.class, e ->
-                        assertThat(e.getRetryAfterSeconds()).isBetween(899L, 900L));
+                        assertThat(e.getRetryAfterSeconds()).isBetween(299L, 300L));
     }
 
     /** The limiter as the application builds it, with this test's Redis and the given configuration. */
@@ -356,6 +364,7 @@ class LoginRateLimiterRedisTest {
         return new ApplicationContextRunner()
                 .withBean(StringRedisTemplate.class, () -> redis)
                 .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
+                .withBean(AccessBanService.class, () -> bans)
                 .withBean(LoginRateLimiter.class);
     }
 
@@ -365,7 +374,7 @@ class LoginRateLimiterRedisTest {
     private static boolean failuresLockAnAddress(LoginRateLimiter limiter, int failures) {
         String address = "10.7.0." + ADDRESSES.incrementAndGet();
         for (int i = 0; i < failures; i++) {
-            limiter.recordFailure(limiter.reserve("user" + i, from(address)));
+            limiter.recordFailure(limiter.reserve("user" + i, from(address), null));
         }
         return redis.hasKey("oj:rl:lock:ip:" + address);
     }
@@ -400,23 +409,23 @@ class LoginRateLimiterRedisTest {
 
     @Test
     void theAccountLimitIsTheConfiguredOne() {
-        LoginRateLimiter demo = new LoginRateLimiter(redis, new SimpleMeterRegistry(), 30, 3);
-        demo.recordFailure(demo.reserve("alice", from("10.0.0.1")));
-        demo.recordFailure(demo.reserve("alice", from("10.0.0.2")));
+        LoginRateLimiter demo = new LoginRateLimiter(redis, new SimpleMeterRegistry(), bans, 30, 3);
+        demo.recordFailure(demo.reserve("alice", from("10.0.0.1"), null));
+        demo.recordFailure(demo.reserve("alice", from("10.0.0.2"), null));
         assertThat(redis.hasKey("oj:rl:lock:account:alice")).isFalse();
 
-        demo.recordFailure(demo.reserve("alice", from("10.0.0.3")));
+        demo.recordFailure(demo.reserve("alice", from("10.0.0.3"), null));
 
-        assertThatThrownBy(() -> demo.reserve("alice", from("10.0.0.4")))
+        assertThatThrownBy(() -> demo.reserve("alice", from("10.0.0.4"), null))
                 .isInstanceOfSatisfying(RateLimitedException.class, e ->
-                        assertThat(e.getRetryAfterSeconds()).isBetween(899L, 900L));
+                        assertThat(e.getRetryAfterSeconds()).isBetween(3599L, 3600L));
     }
 
     /** Whether {@code failures} failures of one fresh account, each from its own address, lock it. */
     private static boolean failuresLockAnAccount(LoginRateLimiter limiter, int failures) {
         String username = "shared" + ADDRESSES.incrementAndGet();
         for (int i = 0; i < failures; i++) {
-            limiter.recordFailure(limiter.reserve(username, from("10.8." + (i / 250) + "." + (i % 250))));
+            limiter.recordFailure(limiter.reserve(username, from("10.8." + (i / 250) + "." + (i % 250)), null));
         }
         return redis.hasKey("oj:rl:lock:account:" + username);
     }
@@ -447,13 +456,13 @@ class LoginRateLimiterRedisTest {
         fail("alice", "10.1.0.50");
 
         assertRefused("alice", "10.9.9.9");
-        assertThatThrownBy(() -> limiter.reserve("alice", from("10.9.9.8")))
+        assertThatThrownBy(() -> limiter.reserve("alice", from("10.9.9.8"), null))
                 .isInstanceOfSatisfying(RateLimitedException.class, e ->
-                        assertThat(e.getRetryAfterSeconds()).isBetween(899L, 900L));
+                        assertThat(e.getRetryAfterSeconds()).isBetween(3599L, 3600L));
         assertAllowed("bob", "10.9.9.9");
     }
 
-    /** Fifty failures from 50 addresses, then the account's 15-minute lock runs out (its hour has not). */
+    /** Fifty failures from 50 addresses, then the account's lock is gone while its counter is not (Redis evicted it). */
     private void accountLockedThenExpired() {
         for (int i = 1; i <= 50; i++) {
             fail("alice", "10.1.0." + i);
@@ -467,7 +476,7 @@ class LoginRateLimiterRedisTest {
     void afterTheAccountLockExpires_oneProbeIsLetThrough_andLocksAgainForEveryoneElse() {
         accountLockedThenExpired();
 
-        Attempt probe = limiter.reserve("alice", from("10.9.9.9"));
+        Attempt probe = limiter.reserve("alice", from("10.9.9.9"), null);
 
         assertThat(probe.accountCount()).isEqualTo(51);
         assertThat(ttl("oj:rl:lock:account:alice")).isBetween(50L, 60L);
@@ -477,7 +486,7 @@ class LoginRateLimiterRedisTest {
     @Test
     void aSuccessfulProbe_liftsTheLockItSet() {
         accountLockedThenExpired();
-        Attempt probe = limiter.reserve("alice", from("10.9.9.9"));
+        Attempt probe = limiter.reserve("alice", from("10.9.9.9"), null);
 
         limiter.recordSuccess(probe);
 
@@ -490,7 +499,7 @@ class LoginRateLimiterRedisTest {
     @Test
     void aReleaseHandsBackEveryPlace_thePairsIncluded() {
         fail("alice", "10.0.0.1", 2);
-        Attempt busy = limiter.reserve("alice", from("10.0.0.1"));
+        Attempt busy = limiter.reserve("alice", from("10.0.0.1"), null);
 
         // Not a verdict on the password (the account was busy, or something broke): not a failure, and no typo
         // forgiven either.
@@ -504,7 +513,7 @@ class LoginRateLimiterRedisTest {
     @Test
     void aReleasedProbe_liftsTheLockItSet() {
         accountLockedThenExpired();
-        Attempt probe = limiter.reserve("alice", from("10.9.9.9"));
+        Attempt probe = limiter.reserve("alice", from("10.9.9.9"), null);
         assertThat(probe.accountProbe()).isTrue();
         assertThat(probe.pairProbe()).isFalse();
 
@@ -515,13 +524,13 @@ class LoginRateLimiterRedisTest {
     }
 
     @Test
-    void aWrongProbe_locksForAnotherFifteenMinutes() {
+    void aWrongProbe_locksForAnotherHour() {
         accountLockedThenExpired();
 
         fail("alice", "10.9.9.9");
 
-        assertThat(ttl("oj:rl:lock:account:alice")).isBetween(890L, 900L);
-        assertRetryAfter("alice", "10.9.9.8", 899, 900);
+        assertThat(ttl("oj:rl:lock:account:alice")).isBetween(3590L, 3600L);
+        assertRetryAfter("alice", "10.9.9.8", 3599, 3600);
     }
 
     @Test
@@ -531,7 +540,7 @@ class LoginRateLimiterRedisTest {
         assertThat(ttl("oj:rl:login:pair:alice|10.0.0.1")).isBetween(290L, 300L);
         assertThat(ttl("oj:rl:login:ip:10.0.0.1")).isBetween(290L, 300L);
         assertThat(ttl("oj:rl:login:account:alice")).isBetween(3590L, 3600L);
-        assertThat(ttl("oj:rl:lock:pair:alice|10.0.0.1")).isBetween(890L, 900L);
+        assertThat(ttl("oj:rl:lock:pair:alice|10.0.0.1")).isBetween(290L, 300L);
     }
 
     @Test
@@ -540,7 +549,7 @@ class LoginRateLimiterRedisTest {
         redis.expire("oj:rl:lock:pair:alice|10.0.0.1", Duration.ofSeconds(30));
         redis.expire("oj:rl:login:pair:alice|10.0.0.1", Duration.ofSeconds(10));
 
-        assertThatThrownBy(() -> limiter.reserve("alice", from("10.0.0.1")))
+        assertThatThrownBy(() -> limiter.reserve("alice", from("10.0.0.1"), null))
                 .isInstanceOfSatisfying(RateLimitedException.class, e ->
                         assertThat(e.getRetryAfterSeconds()).isBetween(29L, 30L));
     }
@@ -562,7 +571,7 @@ class LoginRateLimiterRedisTest {
     @Test
     void aSuccessForgivesThePairAndHandsBackItsAccountPlace() {
         fail("alice", "10.0.0.1", 2);
-        Attempt success = limiter.reserve("alice", from("10.0.0.1"));
+        Attempt success = limiter.reserve("alice", from("10.0.0.1"), null);
 
         limiter.recordSuccess(success);
 
@@ -575,7 +584,7 @@ class LoginRateLimiterRedisTest {
 
     @Test
     void aSuccessAfterTheCountersExpiredLeavesNothingBehind() {
-        Attempt success = limiter.reserve("alice", from("10.0.0.1"));
+        Attempt success = limiter.reserve("alice", from("10.0.0.1"), null);
         redis.delete(List.of("oj:rl:login:pair:alice|10.0.0.1", "oj:rl:login:account:alice", "oj:rl:login:ip:10.0.0.1"));
 
         limiter.recordSuccess(success);
@@ -606,11 +615,11 @@ class LoginRateLimiterRedisTest {
                     // Its own message: this is not about failed logins.
                     assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PASSWORD_CHANGE_RATE_LIMITED);
                     assertThat(e.getErrorCode().getStatusCode().value()).isEqualTo(429);
-                    assertThat(e.getRetryAfterSeconds()).isBetween(899L, 900L);
+                    assertThat(e.getRetryAfterSeconds()).isBetween(299L, 300L);
                 });
         assertThatCode(() -> limiter.reservePasswordChange(someoneElse)).doesNotThrowAnyException();
         assertThat(ttl("oj:rl:login:pwchange:" + me)).isBetween(290L, 300L);
-        assertThat(ttl("oj:rl:lock:pwchange:" + me)).isBetween(890L, 900L);
+        assertThat(ttl("oj:rl:lock:pwchange:" + me)).isBetween(290L, 300L);
 
         redis.expire("oj:rl:lock:pwchange:" + me, Duration.ofSeconds(42));
         assertThatThrownBy(() -> limiter.reservePasswordChange(me))
@@ -620,7 +629,7 @@ class LoginRateLimiterRedisTest {
 
     /**
      * A stolen session fires 20 wrong current passwords at once: each takes its place before BCrypt runs, so at most
-     * the limit and one probe are checked, and the failures then lock password changes for 15 minutes.
+     * the limit and one probe are checked, and the failures then lock password changes for 5 minutes.
      */
     @Test
     void aBurstOfWrongCurrentPasswordsGetsAtMostSixChecks() throws Exception {
@@ -658,7 +667,7 @@ class LoginRateLimiterRedisTest {
         assertThat(checked.get() + refused.get()).isEqualTo(threads);
         assertThatThrownBy(() -> limiter.reservePasswordChange(me))
                 .isInstanceOfSatisfying(RateLimitedException.class,
-                        e -> assertThat(e.getRetryAfterSeconds()).isGreaterThan(800));
+                        e -> assertThat(e.getRetryAfterSeconds()).isGreaterThan(290));
     }
 
     @Test
@@ -695,5 +704,68 @@ class LoginRateLimiterRedisTest {
         limiter.releasePasswordChange(probe);
         assertThat(redis.hasKey("oj:rl:lock:pwchange:" + me)).isFalse();
         assertThat(value("oj:rl:login:pwchange:" + me)).isEqualTo("5");
+    }
+
+    // --- trusted browsers: strangers' failures never lock an account's owner out of a browser they use
+
+    private Attempt reserveTrusted(String username, String ip, String key) {
+        return limiter.reserve(username, from(ip), key);
+    }
+
+    @Test
+    void anAccountShutToUnknownClientsStaysOpenToItsTrustedBrowser() {
+        for (int i = 1; i <= 51; i++) {
+            try {
+                fail("admin", "10.1.0." + i);
+            } catch (RateLimitedException e) {
+                assertThat(i).as("refused only past the limit").isEqualTo(51);
+            }
+        }
+        assertRefused("admin", "10.9.9.9");
+
+        // The same browser, from an address nobody has seen.
+        assertThatCode(() -> limiter.recordSuccess(reserveTrusted("admin", "10.9.9.9", "laptop")))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    void aTrustedBrowserIsLockedAloneAfterFiveFailures() {
+        for (int i = 0; i < 5; i++) {
+            limiter.recordFailure(reserveTrusted("alice", "10.0.0.1", "laptop"));
+        }
+
+        assertThatThrownBy(() -> reserveTrusted("alice", "10.0.0.2", "laptop"))
+                .isInstanceOfSatisfying(RateLimitedException.class, e ->
+                        assertThat(e.getRetryAfterSeconds()).isBetween(299L, 300L));
+        // Another of her browsers, and an unknown client at the same address, have their own counters.
+        assertThatCode(() -> reserveTrusted("alice", "10.0.0.1", "phone")).doesNotThrowAnyException();
+        assertAllowed("alice", "10.0.0.1");
+        assertThat(redis.hasKey("oj:rl:login:ip:10.0.0.1")).isFalse();
+    }
+
+    @Test
+    void afterFiveMinutesALockedBrowserMayTryAgain() {
+        for (int i = 0; i < 5; i++) {
+            limiter.recordFailure(reserveTrusted("alice", "10.0.0.1", "laptop"));
+        }
+        // What five minutes do: both keys expire.
+        redis.delete(List.of("oj:rl:lock:device:laptop", "oj:rl:login:device:laptop"));
+
+        assertThatCode(() -> reserveTrusted("alice", "10.0.0.1", "laptop")).doesNotThrowAnyException();
+    }
+
+    @Test
+    void theThirtiethFailureOfAnAddressBansIt_once() {
+        for (int i = 1; i <= 29; i++) {
+            fail("user" + i, "10.0.0.1");
+        }
+        verify(bans, never()).banForFailedLogins(anyString(), anyString());
+
+        fail("user30", "10.0.0.1");
+        // An admin lifted the ban and the lock ran out: a typo in the same window does not ban it again.
+        redis.delete("oj:rl:lock:ip:10.0.0.1");
+        fail("user31", "10.0.0.1");
+
+        verify(bans, times(1)).banForFailedLogins(eq("10.0.0.1"), any());
     }
 }

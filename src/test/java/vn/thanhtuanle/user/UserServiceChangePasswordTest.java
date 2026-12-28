@@ -52,6 +52,7 @@ class UserServiceChangePasswordTest {
     @Mock DefaultAdminPasswordGauge gauge;
     @Mock LoginRateLimiter loginRateLimiter;
 
+    @Mock vn.thanhtuanle.security.TrustedDeviceService trustedDevices;
     @InjectMocks UserService userService;
 
     private final UUID id = UUID.randomUUID();

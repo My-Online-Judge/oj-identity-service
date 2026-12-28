@@ -34,6 +34,7 @@ class UserServiceListTest {
     @Mock RoleRepository roleRepository;
     @Mock UserMapper userMapper;
 
+    @Mock vn.thanhtuanle.security.TrustedDeviceService trustedDevices;
     @InjectMocks UserService userService;
 
     @Test

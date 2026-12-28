@@ -23,6 +23,7 @@ import vn.thanhtuanle.entity.User;
 import vn.thanhtuanle.repository.TokenRepository;
 import vn.thanhtuanle.security.LoginRateLimiter;
 import vn.thanhtuanle.security.LoginRateLimiter.PasswordChangeAttempt;
+import vn.thanhtuanle.security.TrustedDeviceService;
 import vn.thanhtuanle.oj.common.web.error.ResourceNotFoundException;
 import vn.thanhtuanle.user.dto.CreateUserRequest;
 import vn.thanhtuanle.user.dto.PublicProfileResponse;
@@ -51,6 +52,7 @@ public class UserService {
     private final UserMapper userMapper;
     private final PasswordEncoder passwordEncoder;
     private final SessionRevoker sessionRevoker;
+    private final TrustedDeviceService trustedDevices;
     private final TokenRepository tokenRepository;
     private final DefaultAdminPasswordGauge defaultAdminPasswordGauge;
     private final LoginRateLimiter loginRateLimiter;
@@ -276,6 +278,7 @@ public class UserService {
     private void endSessions(UUID userId) {
         userRepository.lockById(userId);
         tokenRepository.deleteAllByUserId(userId);
+        trustedDevices.forgetAll(userId);
         sessionRevoker.revokeAccessTokensAfterCommit(List.of(userId));
         // A BCrypt check (~100 ms): after the commit, not while the user's row is locked.
         afterCommit(defaultAdminPasswordGauge::refresh);

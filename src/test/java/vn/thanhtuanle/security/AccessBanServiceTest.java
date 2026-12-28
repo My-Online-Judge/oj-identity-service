@@ -14,12 +14,15 @@ import vn.thanhtuanle.entity.AccessBan;
 import vn.thanhtuanle.security.dto.CreateBanRequest;
 
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -114,5 +117,36 @@ class AccessBanServiceTest {
         assertThatThrownBy(() -> service.delete(id))
                 .isInstanceOfSatisfying(AppException.class,
                         e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.BAN_NOT_FOUND));
+    }
+
+    @Test
+    void failedLoginsBanTheAddressUntilAnAdminLiftsIt() {
+        AccessBan temporary = AccessBan.builder().type(BanType.IP).value("1.2.3.4")
+                .expiresAt(LocalDateTime.now().plusHours(1)).build();
+        when(repository.findByTypeAndValue(BanType.IP, "1.2.3.4")).thenReturn(Optional.of(temporary));
+        when(repository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        service.banForFailedLogins("1.2.3.4", "30 wrong passwords in 5 minutes");
+
+        assertThat(temporary.getExpiresAt()).isNull();
+        assertThat(temporary.getReason()).isEqualTo("30 wrong passwords in 5 minutes");
+        verify(mirror).add(temporary);
+    }
+
+    @Test
+    void failedLoginsNeverBanAPrivateAddress() {
+        for (String ip : List.of("10.42.0.1", "172.18.0.5", "192.168.1.1", "127.0.0.1", "::1", "fd00::1")) {
+            service.banForFailedLogins(ip, "x");
+        }
+
+        verify(repository, never()).save(any());
+    }
+
+    @Test
+    void aBanThatCannotBeSavedDoesNotBreakTheLogin() {
+        when(repository.save(any())).thenThrow(new IllegalStateException("db down"));
+
+        assertThatCode(() -> service.banForFailedLogins("1.2.3.4", "x")).doesNotThrowAnyException();
+        verify(mirror, never()).add(any());
     }
 }

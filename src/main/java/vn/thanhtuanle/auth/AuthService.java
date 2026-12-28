@@ -34,6 +34,7 @@ import vn.thanhtuanle.common.util.JwtUtil;
 import vn.thanhtuanle.common.util.Sleeper;
 import vn.thanhtuanle.security.LoginAttemptService;
 import vn.thanhtuanle.security.LoginRateLimiter;
+import vn.thanhtuanle.security.TrustedDeviceService;
 import vn.thanhtuanle.entity.Token;
 import vn.thanhtuanle.entity.User;
 import vn.thanhtuanle.repository.TokenRepository;
@@ -97,6 +98,7 @@ public class AuthService {
     private final LoginRateLimiter loginRateLimiter;
     private final LoginAttemptService loginAttemptService;
     private final SessionRevoker sessionRevoker;
+    private final TrustedDeviceService trustedDevices;
     private final Clock clock;
     private final Sleeper sleeper;
     private final TransactionTemplate transactionTemplate;
@@ -123,6 +125,14 @@ public class AuthService {
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final ObjectMapper JSON = new ObjectMapper();
+
+    /** What a login is checked against when its account has no password to check: the hash of a random one. */
+    private String noAccountHash;
+
+    @PostConstruct
+    void hashForMissingAccounts() {
+        noAccountHash = passwordEncoder.encode(randomUrlToken());
+    }
 
     /**
      * Startup check. The id token's signature is not checked ({@link GoogleIdTokenVerifier}): TLS to Google's token
@@ -362,6 +372,8 @@ public class AuthService {
         return AuthResponse.builder()
                 .accessToken(accessToken)
                 .refreshToken(refreshToken)
+                // Only a password login has a limit for the browser to be trusted past.
+                .deviceToken(user.getPassword() == null ? null : trustedDevices.trust(user, meta.deviceToken()))
                 .build();
     }
 
@@ -458,7 +470,9 @@ public class AuthService {
      * bookkeeping; the caller sets the returned tokens as HttpOnly cookies.
      *
      * <p>The attempt takes its place in the limiter's counters before the password is checked, so a burst is refused
-     * at once (429) beyond the pair's five and one probe, with no BCrypt. Only a credential outcome counts as a
+     * at once (429) beyond the pair's five and one probe, with no BCrypt. A browser that signed in to this account before
+     * ({@link TrustedDeviceService}) is counted on its own, so strangers' failures never lock its owner out.
+     * Only a credential outcome counts as a
      * failure; an attempt that ends without one hands its places back.
      *
      * <p>Deliberately not {@code @Transactional}: a failure sleeps the limiter's backoff (up to 4 s) before
@@ -467,12 +481,16 @@ public class AuthService {
      * The connection part also needs {@code spring.jpa.open-in-view: false} (application.yml).
      */
     public AuthResponse authenticateWithPassword(String username, String password, ClientMeta meta) {
-        LoginRateLimiter.Attempt attempt = loginRateLimiter.reserve(username, meta);
+        LoginRateLimiter.Attempt attempt = loginRateLimiter.reserve(username, meta,
+                trustedDevices.trustedKey(username, meta.deviceToken()).orElse(null));
 
         AuthResponse tokens;
         try {
-            User user = userRepository.findByUsername(username)
-                    .filter(u -> u.getPassword() != null && passwordEncoder.matches(password, u.getPassword()))
+            Optional<User> withPassword = userRepository.findByUsername(username).filter(u -> u.getPassword() != null);
+            // BCrypt runs for a missing account or password too, or the quicker answer would tell which accounts have one.
+            boolean matches = passwordEncoder.matches(password,
+                    withPassword.map(User::getPassword).orElse(noAccountHash));
+            User user = withPassword.filter(u -> matches)
                     .orElseThrow(() -> new AppException(ErrorCode.USER_NOT_EXISTED));
 
             if (user.getStatus() == null || user.getStatus() != CommonStatus.ACTIVE.getValue()) {
@@ -557,6 +575,7 @@ public class AuthService {
         return AuthResponse.builder()
                 .accessToken(accessToken)
                 .refreshToken(refreshToken)
+                .deviceToken(trustedDevices.trust(user, meta.deviceToken()))
                 .build();
     }
 

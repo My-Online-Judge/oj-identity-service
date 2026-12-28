@@ -186,6 +186,9 @@ public class AuthController {
         authCookies.writeAccess(response, auth.getAccessToken(),
                 Math.toIntExact(Duration.ofMillis(accessTokenTtlMillis).toSeconds()));
         authCookies.writeRefresh(response, auth.getRefreshToken(), REFRESH_TOKEN_MAX_AGE);
+        if (auth.getDeviceToken() != null) {
+            authCookies.writeTrustedDevice(response, auth.getDeviceToken());
+        }
     }
 
     private void writeOAuthCookie(HttpServletResponse response, String name, String value, int maxAge) {

@@ -34,6 +34,7 @@ class UserServiceCreateTest {
     @Mock UserMapper userMapper;
     @Mock PasswordEncoder passwordEncoder;
 
+    @Mock vn.thanhtuanle.security.TrustedDeviceService trustedDevices;
     @InjectMocks UserService userService;
 
     private CreateUserRequest validReq() {
