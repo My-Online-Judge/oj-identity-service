@@ -27,6 +27,11 @@ been changed, the setting is ignored: change it later with `PUT /api/v1/users/me
 - `OJ_LOGIN_IP_LIMIT` (`oj.login.ip-limit`, default 30 failed password checks per address in 5 minutes) and
   `OJ_LOGIN_ACCOUNT_LIMIT` (`oj.login.account-limit`, default 50 attempts per account in an hour) must be at least 1:
   a value below 1 makes the service refuse to start with an `IllegalStateException` naming the setting.
+- Five wrong passwords for one account from one address within 5 minutes lock that pair for 15 minutes: every try,
+  the right password included, is refused 429 with the wait in `Retry-After`. The address and account limits lock for
+  15 minutes too.
+- An unknown username, or an account without a password, costs the same BCrypt check and answers the same error as a
+  wrong password, so neither the answer nor its time tells which accounts have one.
 - A password change takes its place before BCrypt runs: 5 per user in 5 minutes, then one probe, and everything after
   it is refused 429 `PASSWORD_CHANGE_RATE_LIMITED` (Retry-After 2 s while the probe is in flight). The fifth wrong
   current password locks password changes for 15 minutes. So a burst of guesses gets at most 6 BCrypt checks.

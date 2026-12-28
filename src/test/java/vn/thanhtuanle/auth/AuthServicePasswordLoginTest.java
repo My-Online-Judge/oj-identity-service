@@ -134,13 +134,14 @@ class AuthServicePasswordLoginTest {
     }
 
     @Test
-    void unknownUser_sameGenericError_neverChecksPassword() {
+    void unknownUser_sameGenericError_afterOnePasswordCheck() {
         when(userRepository.findByUsername("ghost")).thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> authService.authenticateWithPassword("ghost", "x", META))
                 .isInstanceOfSatisfying(AppException.class,
                         e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.USER_NOT_EXISTED));
-        verify(passwordEncoder, never()).matches(any(), any());
+        // The check costs what a real one costs, so the answer's time does not say whether the account exists.
+        verify(passwordEncoder).matches(eq("x"), any());
     }
 
     @Test
@@ -150,6 +151,7 @@ class AuthServicePasswordLoginTest {
 
         assertThatThrownBy(() -> authService.authenticateWithPassword("admin", "x", META))
                 .isInstanceOf(AppException.class);
+        verify(passwordEncoder).matches(eq("x"), any());
         verify(jwtUtil, never()).generateToken(any(), anyLong());
     }
 

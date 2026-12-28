@@ -124,6 +124,14 @@ public class AuthService {
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    /** What a login is checked against when its account has no password to check: the hash of a random one. */
+    private String noAccountHash;
+
+    @PostConstruct
+    void hashForMissingAccounts() {
+        noAccountHash = passwordEncoder.encode(randomUrlToken());
+    }
+
     /**
      * Startup check. The id token's signature is not checked ({@link GoogleIdTokenVerifier}): TLS to Google's token
      * endpoint is what proves who issued it, so a token URI that is not https would accept anyone's token.
@@ -471,8 +479,11 @@ public class AuthService {
 
         AuthResponse tokens;
         try {
-            User user = userRepository.findByUsername(username)
-                    .filter(u -> u.getPassword() != null && passwordEncoder.matches(password, u.getPassword()))
+            Optional<User> withPassword = userRepository.findByUsername(username).filter(u -> u.getPassword() != null);
+            // BCrypt runs for a missing account or password too, or the quicker answer would tell which accounts have one.
+            boolean matches = passwordEncoder.matches(password,
+                    withPassword.map(User::getPassword).orElse(noAccountHash));
+            User user = withPassword.filter(u -> matches)
                     .orElseThrow(() -> new AppException(ErrorCode.USER_NOT_EXISTED));
 
             if (user.getStatus() == null || user.getStatus() != CommonStatus.ACTIVE.getValue()) {
