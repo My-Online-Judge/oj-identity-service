@@ -32,6 +32,7 @@ public class SecurityConfig {
     private static final String[] WHITE_LIST = {
             "/api/v1/auth/**",
             "/api/v1/users/public",
+            "/api/v1/contact",
             "/api/v1/users/public/**",
             "/swagger-ui/**",
             "/v3/api-docs/**",

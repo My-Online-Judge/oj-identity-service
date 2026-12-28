@@ -27,17 +27,22 @@ import java.util.UUID;
  *       password check;</li>
  *   <li>otherwise it is counted. The one that goes over a limit (5 per pair, 50 per account by default,
  *       {@code oj.login.account-limit}) locks that key in the same step (for {@link #PROBE_LOCK_TTL} 60 s, until its
- *       failure makes it 15 minutes) and is let through as the single probe; everything after it is refused.</li>
+ *       failure makes it the full lock) and is let through as the single probe; everything after it is refused.</li>
  * </ul>
  * A failure keeps its places, and the failure that reaches a limit locks it ({@link #recordFailure}). A success hands
  * its places back, forgives its pair and lifts a lock it set as the probe ({@link #recordSuccess}). So a burst gets at
  * most limit + 1 password checks per key, and after a lock runs out one probe may try again: the right password signs
- * in, a wrong one locks for another 15 minutes.
+ * in, a wrong one locks for the full time again.
  *
  * <p>The IP counts failed password checks only (30 in 5 minutes by default, {@code oj.login.ip-limit}): a failure
- * increments it, and the one that reaches the limit locks the address for 15 minutes. Correct logins never count, in
+ * increments it, and the one that reaches the limit bans the address until an admin lifts it. Correct logins never count, in
  * flight or after, so a hall behind one NAT address that signs in at once is not refused, and a typo during that burst
- * is one failure among the hall's, not a 15-minute lock for everyone.
+ * is one failure among the hall's, not a ban for everyone.
+ *
+ * <p>A pair is locked for {@link #LOCK} (5 minutes), an account for {@link #ACCOUNT_LOCK} (1 hour). Usernames are public, so
+ * anyone can bring an account's lock about: it shuts out unknown clients only. A browser trusted for the account
+ * ({@link TrustedDeviceService}) is counted under its own key instead (5 failures, then {@link #LOCK}), and neither the
+ * account's counter nor the address's applies to it.
  *
  * <p>A lock's value says who set it: {@code probe:<random>} for the probe's, {@code fail:<random>} for a failure's. The
  * probe lifts only a lock that still holds its own value, so a failure still in flight that locked the key again keeps
@@ -59,7 +64,9 @@ public class LoginRateLimiter {
     static final String LOCK_PREFIX = "oj:rl:lock:";
     static final Duration WINDOW = Duration.ofMinutes(5);
     static final Duration ACCOUNT_WINDOW = Duration.ofHours(1);
-    static final Duration LOCK = Duration.ofMinutes(15);
+    static final Duration LOCK = Duration.ofMinutes(5);
+    /** How long an account stays shut to unknown clients; a trusted browser is not affected. */
+    static final Duration ACCOUNT_LOCK = Duration.ofHours(1);
     static final int PAIR_LIMIT = 5;
     static final int PASSWORD_CHANGE_LIMIT = 5;
     static final Duration MAX_BACKOFF = Duration.ofSeconds(8);
@@ -70,12 +77,12 @@ public class LoginRateLimiter {
     static final String FAIL_LOCK = "fail:";
     /**
      * How long a probe's lock lasts. It outlives its probe only if identity dies mid-probe (a failed probe overwrites
-     * it with a {@link #LOCK 15-minute} failure lock, a settled one deletes it), and clients refused meanwhile are told
-     * to retry in {@link #PROBE_RETRY}, so it must not hold the key for 15 minutes.
+     * it with a failure's full lock, a settled one deletes it), and clients refused meanwhile are told
+     * to retry in {@link #PROBE_RETRY}, so it must not hold the key that long.
      */
     static final Duration PROBE_LOCK_TTL = Duration.ofSeconds(60);
     /** A lock's length, so the longest Retry-After: a refusal answers what is left of the locks refusing it. */
-    public static final long LOCK_SECONDS = LOCK.toSeconds();
+    public static final long LONGEST_LOCK_SECONDS = ACCOUNT_LOCK.toSeconds();
 
     /**
      * KEYS: lock_1, counter_1, …, lock_n, counter_n for the dimensions an attempt takes a place in (pair, account), then
@@ -174,12 +181,30 @@ public class LoginRateLimiter {
      * over the limit and locked it, i.e. is that key's probe, and the value it wrote into those locks ({@code null}
      * when it is no key's probe). It takes no place in the IP's counter, which counts failures only.
      */
-    public record Attempt(String username, String ip, long pairCount, long accountCount,
+    public record Attempt(String username, String ip, String device, long pairCount, long accountCount,
                           boolean pairProbe, boolean accountProbe, String probeToken) {
 
-        /** An attempt that is no key's probe. */
+        /** An unknown client's attempt that is no key's probe. */
         public Attempt(String username, String ip, long pairCount, long accountCount) {
-            this(username, ip, pairCount, accountCount, false, false, null);
+            this(username, ip, null, pairCount, accountCount);
+        }
+
+        private Attempt(String username, String ip, String device, long pairCount, long accountCount) {
+            this(username, ip, device, pairCount, accountCount, false, false, null);
+        }
+
+        /** What this attempt's own failures are counted under: its trusted browser, else the (username, IP) pair. */
+        private String own() {
+            return device == null ? pair(username, ip) : "device:" + device;
+        }
+
+        /** The account and the address are counted for unknown clients only: null for a trusted browser. */
+        private String accountKey() {
+            return device == null ? account(username) : null;
+        }
+
+        private String addressKey() {
+            return device == null ? LoginRateLimiter.ip(ip) : null;
         }
     }
 
@@ -192,20 +217,25 @@ public class LoginRateLimiter {
     }
 
     private final StringRedisTemplate redis;
+    private final AccessBanService bans;
     private final Counter throttled;
     private final Counter fallbacks;
-    /** Failed password checks from one address in {@link #WINDOW} that lock it ({@code oj.login.ip-limit}). */
+    /** Failed password checks from one address in {@link #WINDOW} that ban it ({@code oj.login.ip-limit}). */
     private final int ipLimit;
-    /** Attempts on one account in {@link #ACCOUNT_WINDOW} past which it locks ({@code oj.login.account-limit}). */
+    /**
+     * Attempts on one account in {@link #ACCOUNT_WINDOW} past which unknown clients are shut out
+     * ({@code oj.login.account-limit}).
+     */
     private final int accountLimit;
 
-    public LoginRateLimiter(StringRedisTemplate redis, MeterRegistry registry,
+    public LoginRateLimiter(StringRedisTemplate redis, MeterRegistry registry, AccessBanService bans,
                             @Value("${oj.login.ip-limit:30}") int ipLimit,
                             @Value("${oj.login.account-limit:50}") int accountLimit) {
         // A limit of 0 would lock every first failure (IP) or refuse every login (account): a typo, never a policy.
         requireAtLeastOne("oj.login.ip-limit (OJ_LOGIN_IP_LIMIT)", ipLimit);
         requireAtLeastOne("oj.login.account-limit (OJ_LOGIN_ACCOUNT_LIMIT)", accountLimit);
         this.redis = redis;
+        this.bans = bans;
         this.ipLimit = ipLimit;
         this.accountLimit = accountLimit;
         // Held for cheap increments; not a guarantee of an always-visible zero series (see the note
@@ -240,15 +270,18 @@ public class LoginRateLimiter {
     /**
      * Takes this attempt's place in the pair and account counters before its password is checked. Throws 429
      * RATE_LIMITED when the pair, the account or the IP is locked, with Retry-After = the longest wait among the locks
-     * refusing it: what is left of a failure's lock (at most 15 minutes), 2 s for a probe's. An attempt that goes over
-     * a limit locks that key and is its probe.
+     * refusing it: what is left of a failure's lock (at most an hour), 2 s for a probe's. An attempt that goes over
+     * a limit locks that key and is its probe. An attempt from a browser trusted for the account
+     * ({@code trustedKey}, from {@link TrustedDeviceService#trustedKey}; null for an unknown client) takes a
+     * place only in that browser's own counter.
      */
     @SuppressWarnings("unchecked")
-    public Attempt reserve(String username, ClientMeta meta) {
-        List<Dimension> dimensions = dimensions(username, meta.ip());
-        String address = ip(meta.ip());
+    public Attempt reserve(String username, ClientMeta meta, String trustedKey) {
+        Attempt uncounted = new Attempt(username, meta.ip(), trustedKey, 0, 0);
+        List<Dimension> dimensions = dimensions(uncounted);
+        String address = uncounted.addressKey();
         if (dimensions.isEmpty() && address == null) {
-            return new Attempt(username, meta.ip(), 0, 0);
+            return uncounted;
         }
         List<String> keys = new ArrayList<>();
         List<String> args = new ArrayList<>();
@@ -270,10 +303,10 @@ public class LoginRateLimiter {
             result = redis.execute(RESERVE, keys, args.toArray());
         } catch (Exception e) {
             failOpen("allowing login", e);
-            return new Attempt(username, meta.ip(), 0, 0);
+            return uncounted;
         }
         if (result == null || result.isEmpty()) {
-            return new Attempt(username, meta.ip(), 0, 0);
+            return uncounted;
         }
         if (result.get(0) == 0L) {
             throttled.increment();
@@ -288,24 +321,27 @@ public class LoginRateLimiter {
             probes[kind] = result.size() > 1 + n + i && result.get(1 + n + i) == 1L;
         }
         boolean probe = probes[Kind.PAIR.ordinal()] || probes[Kind.ACCOUNT.ordinal()];
-        return new Attempt(username, meta.ip(), counts[Kind.PAIR.ordinal()], counts[Kind.ACCOUNT.ordinal()],
+        return new Attempt(username, meta.ip(), uncounted.device(), counts[Kind.PAIR.ordinal()],
+                counts[Kind.ACCOUNT.ordinal()],
                 probes[Kind.PAIR.ordinal()], probes[Kind.ACCOUNT.ordinal()], probe ? probeToken : null);
     }
 
     /**
      * A failed attempt keeps its places, and a lock it set as the probe stays. The one that reached a limit locks that
-     * pair or account. The failure is counted for its IP, and the one that reaches the IP limit locks the address.
+     * pair, trusted browser or account. An unknown client's failure is counted for its IP too, and the one that reaches
+     * the IP limit locks the address and bans it until an admin lifts the ban.
      * Returns the delay: {@link #backoff} of its pair count, or none above the pair limit (such an attempt is a probe,
      * or got past a lock that is in force by now: delaying it would only hold a worker thread).
      */
     public Duration recordFailure(Attempt attempt) {
         String failToken = FAIL_LOCK + UUID.randomUUID();
         try {
-            lockAtLimit(pair(attempt.username(), attempt.ip()), attempt.pairCount(), PAIR_LIMIT, failToken);
-            lockAtLimit(account(attempt.username()), attempt.accountCount(), accountLimit, failToken);
-            String address = ip(attempt.ip());
-            if (address != null) {
-                countFailure(address, ipLimit, failToken);
+            lockAtLimit(attempt.own(), attempt.pairCount(), PAIR_LIMIT, failToken, LOCK);
+            lockAtLimit(attempt.accountKey(), attempt.accountCount(), accountLimit, failToken, ACCOUNT_LOCK);
+            String address = attempt.addressKey();
+            // Exactly the limit, so a ban an admin lifts at once is not put back by the next typo in the window.
+            if (address != null && countFailure(address, ipLimit, failToken) == ipLimit) {
+                bans.banForFailedLogins(attempt.ip(), ipLimit + " wrong passwords in " + WINDOW.toMinutes() + " minutes");
             }
         } catch (Exception e) {
             failOpen("lock not set", e);
@@ -331,8 +367,8 @@ public class LoginRateLimiter {
     }
 
     private void settle(Attempt attempt, boolean success) {
-        String pair = pair(attempt.username(), attempt.ip());
-        String account = account(attempt.username());
+        String pair = attempt.own();
+        String account = attempt.accountKey();
         List<String> counters = new ArrayList<>(2);
         boolean deletePair = success && pair != null;
         if (pair != null && (success || attempt.pairCount() > 0)) {
@@ -394,12 +430,12 @@ public class LoginRateLimiter {
 
     /**
      * A wrong current password keeps its place; the one whose place reached the limit locks password changes for
-     * {@link #LOCK 15 minutes} (overwriting a probe's lock).
+     * {@link #LOCK 5 minutes} (overwriting a probe's lock).
      */
     public void recordPasswordChangeFailure(PasswordChangeAttempt attempt) {
         try {
             lockAtLimit(passwordChange(attempt.userId()), attempt.count(), PASSWORD_CHANGE_LIMIT,
-                    FAIL_LOCK + UUID.randomUUID());
+                    FAIL_LOCK + UUID.randomUUID(), LOCK);
         } catch (Exception e) {
             failOpen("password change lock not set", e);
         }
@@ -435,16 +471,17 @@ public class LoginRateLimiter {
         log.warn("Rate limiter unavailable, {}: {}", outcome, e.getMessage());
     }
 
-    private void lockAtLimit(String suffix, long count, int limit, String failToken) {
+    private void lockAtLimit(String suffix, long count, int limit, String failToken, Duration lock) {
         if (suffix != null && count >= limit) {
-            redis.opsForValue().set(LOCK_PREFIX + suffix, failToken, LOCK);
+            redis.opsForValue().set(LOCK_PREFIX + suffix, failToken, lock);
         }
     }
 
-    /** Counts one failure for this key in a {@link #WINDOW}; the one that reaches the limit locks the key. */
-    private void countFailure(String suffix, int limit, String failToken) {
-        redis.execute(COUNT_FAILURE, List.of(COUNT_PREFIX + suffix, LOCK_PREFIX + suffix), String.valueOf(limit),
-                String.valueOf(WINDOW.toMillis()), failToken, String.valueOf(LOCK.toMillis()));
+    /** Counts one failure for this key in a {@link #WINDOW}; the one that reaches the limit locks it. Returns the count. */
+    private long countFailure(String suffix, int limit, String failToken) {
+        Long count = redis.execute(COUNT_FAILURE, List.of(COUNT_PREFIX + suffix, LOCK_PREFIX + suffix),
+                String.valueOf(limit), String.valueOf(WINDOW.toMillis()), failToken, String.valueOf(LOCK.toMillis()));
+        return count == null ? 0 : count;
     }
 
     /** Whole seconds, rounded up, never below 1: a client told 0 would retry at once. */
@@ -461,13 +498,13 @@ public class LoginRateLimiter {
     }
 
     /** The dimensions an attempt takes a place in before its password is checked (not the IP: it counts failures). */
-    private List<Dimension> dimensions(String username, String ip) {
+    private List<Dimension> dimensions(Attempt attempt) {
         List<Dimension> dimensions = new ArrayList<>(2);
-        String pair = pair(username, ip);
+        String pair = attempt.own();
         if (pair != null) {
             dimensions.add(new Dimension(Kind.PAIR, pair, PAIR_LIMIT, WINDOW));
         }
-        String account = account(username);
+        String account = attempt.accountKey();
         if (account != null) {
             dimensions.add(new Dimension(Kind.ACCOUNT, account, accountLimit, ACCOUNT_WINDOW));
         }

@@ -4,6 +4,8 @@ import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import vn.thanhtuanle.common.util.ClientMeta;
+import vn.thanhtuanle.security.TrustedDeviceService;
 
 /**
  * Auth-cookie writing shared by the auth and user controllers: every cookie the service sets goes through
@@ -53,6 +55,12 @@ public class AuthCookies {
     public void writeRefresh(HttpServletResponse response, String value, int maxAge) {
         write(response, REFRESH_TOKEN_COOKIE, value, maxAge, secure, REFRESH_COOKIE_PATH);
         write(response, REFRESH_TOKEN_COOKIE, null, 0, secure, ROOT_PATH);
+    }
+
+    /** Outlives the session on purpose: logging out does not make the browser a stranger to the account. */
+    public void writeTrustedDevice(HttpServletResponse response, String value) {
+        write(response, ClientMeta.TRUSTED_DEVICE_COOKIE, value,
+                Math.toIntExact(TrustedDeviceService.LIFETIME.toSeconds()), secure, REFRESH_COOKIE_PATH);
     }
 
     /** Expire both session cookies in the browser, the refresh cookie at its current and its legacy path. */

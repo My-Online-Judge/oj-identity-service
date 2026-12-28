@@ -8,6 +8,7 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.security.web.util.matcher.IpAddressMatcher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import vn.thanhtuanle.common.enums.BanType;
@@ -21,12 +22,18 @@ import vn.thanhtuanle.security.dto.BanResponse;
 import vn.thanhtuanle.security.dto.CreateBanRequest;
 
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class AccessBanService {
+
+    private static final List<IpAddressMatcher> PRIVATE_ADDRESSES = Stream.of("10.0.0.0/8", "172.16.0.0/12",
+            "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10")
+            .map(IpAddressMatcher::new).toList();
 
     private final AccessBanRepository repository;
     private final AccessBanMirror mirror;
@@ -53,6 +60,28 @@ public class AccessBanService {
         mirror.add(ban);
         log.info("Banned {} {} until {}", type, value, expiresAt == null ? "forever" : expiresAt);
         return toResponse(ban);
+    }
+
+    /**
+     * Bans an address whose failed logins reached the limit, until an admin lifts it. Never throws: the login it follows
+     * is answered either way, and {@link LoginRateLimiter}'s own lock is already on the address. A private address is
+     * never banned here: it is this network's (or a proxy that hides the clients behind it), so it stands for everyone.
+     */
+    public void banForFailedLogins(String ip, String reason) {
+        try {
+            if (PRIVATE_ADDRESSES.stream().anyMatch(range -> range.matches(ip))) {
+                log.warn("Not banning private address {}: {}", ip, reason);
+                return;
+            }
+            AccessBan ban = repository.findByTypeAndValue(BanType.IP, ip)
+                    .orElseGet(() -> AccessBan.builder().type(BanType.IP).value(ip).build());
+            ban.setReason(reason);
+            ban.setExpiresAt(null);
+            mirror.add(repository.save(ban));
+            log.warn("Banned address {}: {}", ip, reason);
+        } catch (Exception e) {
+            log.warn("Could not ban address {}: {}", ip, e.getMessage());
+        }
     }
 
     public PageResponse<BanResponse> list(int page, int size) {

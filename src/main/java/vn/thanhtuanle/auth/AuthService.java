@@ -34,6 +34,7 @@ import vn.thanhtuanle.common.util.JwtUtil;
 import vn.thanhtuanle.common.util.Sleeper;
 import vn.thanhtuanle.security.LoginAttemptService;
 import vn.thanhtuanle.security.LoginRateLimiter;
+import vn.thanhtuanle.security.TrustedDeviceService;
 import vn.thanhtuanle.entity.Token;
 import vn.thanhtuanle.entity.User;
 import vn.thanhtuanle.repository.TokenRepository;
@@ -97,6 +98,7 @@ public class AuthService {
     private final LoginRateLimiter loginRateLimiter;
     private final LoginAttemptService loginAttemptService;
     private final SessionRevoker sessionRevoker;
+    private final TrustedDeviceService trustedDevices;
     private final Clock clock;
     private final Sleeper sleeper;
     private final TransactionTemplate transactionTemplate;
@@ -370,6 +372,8 @@ public class AuthService {
         return AuthResponse.builder()
                 .accessToken(accessToken)
                 .refreshToken(refreshToken)
+                // Only a password login has a limit for the browser to be trusted past.
+                .deviceToken(user.getPassword() == null ? null : trustedDevices.trust(user, meta.deviceToken()))
                 .build();
     }
 
@@ -466,7 +470,9 @@ public class AuthService {
      * bookkeeping; the caller sets the returned tokens as HttpOnly cookies.
      *
      * <p>The attempt takes its place in the limiter's counters before the password is checked, so a burst is refused
-     * at once (429) beyond the pair's five and one probe, with no BCrypt. Only a credential outcome counts as a
+     * at once (429) beyond the pair's five and one probe, with no BCrypt. A browser that signed in to this account before
+     * ({@link TrustedDeviceService}) is counted on its own, so strangers' failures never lock its owner out.
+     * Only a credential outcome counts as a
      * failure; an attempt that ends without one hands its places back.
      *
      * <p>Deliberately not {@code @Transactional}: a failure sleeps the limiter's backoff (up to 4 s) before
@@ -475,7 +481,8 @@ public class AuthService {
      * The connection part also needs {@code spring.jpa.open-in-view: false} (application.yml).
      */
     public AuthResponse authenticateWithPassword(String username, String password, ClientMeta meta) {
-        LoginRateLimiter.Attempt attempt = loginRateLimiter.reserve(username, meta);
+        LoginRateLimiter.Attempt attempt = loginRateLimiter.reserve(username, meta,
+                trustedDevices.trustedKey(username, meta.deviceToken()).orElse(null));
 
         AuthResponse tokens;
         try {
@@ -568,6 +575,7 @@ public class AuthService {
         return AuthResponse.builder()
                 .accessToken(accessToken)
                 .refreshToken(refreshToken)
+                .deviceToken(trustedDevices.trust(user, meta.deviceToken()))
                 .build();
     }
 

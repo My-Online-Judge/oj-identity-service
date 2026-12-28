@@ -35,6 +35,7 @@ class UserServiceResetPasswordTest {
     @Mock vn.thanhtuanle.repository.TokenRepository tokenRepository;
     @Mock DefaultAdminPasswordGauge gauge;
 
+    @Mock vn.thanhtuanle.security.TrustedDeviceService trustedDevices;
     @InjectMocks UserService userService;
 
     private User user(UUID id, String... roleNames) {

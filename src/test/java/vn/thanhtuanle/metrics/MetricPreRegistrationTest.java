@@ -10,6 +10,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import vn.thanhtuanle.security.AccessBanService;
 import vn.thanhtuanle.security.LoginRateLimiter;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -30,6 +31,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class MetricPreRegistrationTest {
 
     @Mock StringRedisTemplate redis;
+    @Mock AccessBanService bans;
 
     MeterRegistry registry;
 
@@ -40,7 +42,7 @@ class MetricPreRegistrationTest {
 
     @Test
     void loginRateLimiterHoldsItsCounter() {
-        new LoginRateLimiter(redis, registry, 30, 50);
+        new LoginRateLimiter(redis, registry, bans, 30, 50);
 
         assertThat(registry.find("oj.login.rate_limited").counter()).isNotNull();
         assertThat(registry.find("oj.redis.fallback").tag("lookup", "login").counter()).isNotNull();

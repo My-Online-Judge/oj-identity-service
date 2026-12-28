@@ -122,9 +122,9 @@ class UserHandlesMigrationTest {
 
     @Test
     void v8IsAJavaMigrationAtVersion8() {
-        cleanAndMigrate("latest");
+        cleanAndMigrate("8");
 
-        MigrationInfo current = flyway("latest").info().current();
+        MigrationInfo current = flyway("8").info().current();
         assertThat(current.getVersion().getVersion()).isEqualTo("8");
         assertThat(current.getType()).isEqualTo(CoreMigrationType.JDBC);
     }

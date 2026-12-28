@@ -117,7 +117,7 @@ class RoleChangeDuringRefreshTest {
 
         // Only the collaborators the refresh path uses; the rest are not reached.
         authService = new AuthService(userRepository, jwtUtil, tokenRepository, null, null, null, null, null, null,
-                null, sessionRevoker, clock, null, null, null, null);
+                null, sessionRevoker, null, clock, null, null, null, null);
     }
 
     private static String pemBase64(String type, byte[] der) {

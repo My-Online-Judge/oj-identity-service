@@ -106,6 +106,7 @@ class AuthServiceGoogleTest {
     private final PlatformTransactionManager transactionManager = mock(PlatformTransactionManager.class);
     @Spy TransactionTemplate transactionTemplate = new TransactionTemplate(transactionManager);
 
+    @Mock vn.thanhtuanle.security.TrustedDeviceService trustedDevices;
     @InjectMocks AuthService authService;
 
     @BeforeEach
