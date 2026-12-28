@@ -4,6 +4,7 @@ import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.util.WebUtils;
 import vn.thanhtuanle.oj.common.client.ClientFingerprint;
+import vn.thanhtuanle.oj.common.client.ClientIpResolver;
 
 
 /**

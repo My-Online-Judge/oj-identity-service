@@ -7,7 +7,7 @@ the code kept its packages (`auth`, `user`, `role`, `permission`, `security`).
 
 | Port | Purpose |
 |---|---|
-| 8000 | API — reachable only inside oj-net; the api-gateway routes `/api/v1/{auth,users,roles,permissions,security}/**` here |
+| 8000 | API — reachable only inside oj-net; the api-gateway routes `/api/v1/{auth,users,roles,permissions,security}/**` and `/api/v1/audit/identity` here |
 | 8081 | actuator: `/actuator/health`, `/actuator/prometheus` (dev/prod profiles) |
 
 Configuration comes from `judge-deployment/.env.identity` (see `.env.identity.example` there): its
@@ -47,6 +47,26 @@ been changed, the setting is ignored: change it later with `PUT /api/v1/users/me
 - A password change takes its place before BCrypt runs: 5 per user in 5 minutes, then one probe, and everything after
   it is refused 429 `PASSWORD_CHANGE_RATE_LIMITED` (Retry-After 2 s while the probe is in flight). The fifth wrong
   current password locks password changes for 5 minutes. So a burst of guesses gets at most 6 BCrypt checks.
+
+## Mail and forgotten passwords
+
+Mail goes out through any SMTP server named by `OJ_MAIL_HOST`, `OJ_MAIL_PORT`, `OJ_MAIL_SECURITY` (`STARTTLS`, the default,
+`TLS` or `NONE`), `OJ_MAIL_USERNAME`, `OJ_MAIL_PASSWORD` and `OJ_MAIL_FROM` (examples in `.env.identity.example`). The service
+refuses to start on half a configuration. Without a host there is no mail. A dead mail server does not make the service
+unhealthy: each mail that could not be sent is an ERROR line, without the address or the link.
+
+- `POST /api/v1/auth/password-reset` (`email`) mails a link to an active account that has a password. The answer is the same
+  for an unknown, disabled or Google-only address. 3 requests an hour per address and per email (429); 503 without a mail host.
+- `POST /api/v1/auth/password-reset/confirm` (`token`, `newPassword`) sets the password and ends every session. A link works
+  once, for 30 minutes, and dies when the password or the email changes. Redis holds only its SHA-256.
+
+## Accounts
+
+- `POST /api/v1/users/import` (`user:create`): up to 100 `users` (`username`, `name`, `email`, `password`), all with the role
+  USER. Every row is created or none; a 400 `USERS_IMPORT_INVALID` names the wrong rows in `errors`, keyed from 1.
+- `PUT /api/v1/users/me` (`name`): the signed-in user's own display name. Other services show the old one for up to 5 minutes.
+- `GET /api/v1/audit/identity` (`audit:read`, SYS_ROOT only): every write made with an admin permission, refused ones included
+  (oj-common's `audit` package; `t_admin_audit`). It holds the path and the status, never the body.
 
 ## Messages to the admins
 

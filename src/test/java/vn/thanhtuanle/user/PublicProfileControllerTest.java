@@ -63,7 +63,7 @@ class PublicProfileControllerTest {
     private static final String CERT_ATTRIBUTE = "jakarta.servlet.request.X509Certificate";
     private static final String EMAIL = "alice@example.com";
 
-    /** The verified mTLS chain the servlet container puts on a request, as in ClientIpResolverTest. */
+    /** The verified mTLS chain the servlet container puts on a request, as in oj-common's ClientIpResolverTest. */
     private static X509Certificate[] peer(String name) throws Exception {
         try (InputStream in = Files.newInputStream(Path.of("src/test/resources/tls/" + name))) {
             return new X509Certificate[] {
